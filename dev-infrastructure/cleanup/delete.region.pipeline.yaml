@@ -51,6 +51,22 @@ resourceGroups:
     variables:
     - name: RESOURCE_GROUP
       configRef: regionRG
+    - name: SUBSCRIPTION_ID
+      value: '$azureSubscriptionId()'
+    - name: REGION
+      configRef: region
+    - name: REGIONAL_DNS_LABEL
+      configRef: dns.regionalSubdomain
+    - name: CX_PARENT_ZONE_ID
+      input:
+        resourceGroup: global
+        step: output
+        name: cxParentZoneResourceId
+    - name: SVC_PARENT_ZONE_ID
+      input:
+        resourceGroup: global
+        step: output
+        name: svcParentZoneResourceId
     shellIdentity:
       input:
         resourceGroup: global

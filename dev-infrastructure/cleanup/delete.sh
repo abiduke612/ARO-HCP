@@ -3,6 +3,10 @@
 set -o errexit
 set -o nounset
 set -o pipefail
+shopt -s inherit_errexit
+
+: "${SUBSCRIPTION_ID:?SUBSCRIPTION_ID is required}"
+: "${REGION:?REGION is required}"
 
 # Usage: RESOURCE_GROUP=<resource-group-name> [DRY_RUN=true] ./cleanup-rg.sh
 # 
@@ -26,6 +30,22 @@ if [[ -z "${RESOURCE_GROUP:-}" ]]; then
 fi
 
 DRY_RUN="${DRY_RUN:-false}"
+PURGE_KEY_VAULTS="${PURGE_KEY_VAULTS:-false}"
+case "$DRY_RUN:$PURGE_KEY_VAULTS" in
+    true:true|true:false|false:true|false:false) ;;
+    *) echo "DRY_RUN and PURGE_KEY_VAULTS must be true or false" >&2; exit 1 ;;
+esac
+export AZURE_CORE_ONLY_SHOW_ERRORS=true
+
+target_group="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP"
+require_target_resource() {
+    if [[ "${1,,}" != "${target_group,,}/providers/"* ]]; then
+        echo "Resource is outside the cleanup target: $1" >&2
+        exit 1
+    fi
+}
+
+az account set --subscription "$SUBSCRIPTION_ID"
 
 echo "🧹 Starting cleanup of resource group: $RESOURCE_GROUP"
 if [[ "$DRY_RUN" == "true" ]]; then
@@ -33,10 +53,74 @@ if [[ "$DRY_RUN" == "true" ]]; then
 fi
 
 # Check if resource group exists
-if [[ "$(az group exists --name "$RESOURCE_GROUP" --output tsv 2>/dev/null)" != "true" ]]; then
+exists=$(az group exists --subscription "$SUBSCRIPTION_ID" --name "$RESOURCE_GROUP" --output tsv)
+if [[ "$exists" == "false" ]]; then
     echo "⚠️ Resource group '$RESOURCE_GROUP' does not exist"
     exit 0
 fi
+[[ "$exists" == "true" ]]
+group=$(az group show --subscription "$SUBSCRIPTION_ID" --name "$RESOURCE_GROUP" --output json)
+jq -e --arg id "$target_group" --arg region "$REGION" \
+    '(.id | ascii_downcase) == ($id | ascii_downcase) and (.location | ascii_downcase) == ($region | ascii_downcase)' <<< "$group" >/dev/null
+
+inventory=$(az resource list --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --output json)
+ids=$(jq -r '.[].id' <<< "$inventory")
+while IFS= read -r id; do
+    [[ -z "$id" ]] && continue
+    require_target_resource "$id"
+done <<< "$ids"
+private_zones=$(jq -r '.[] | select((.type | ascii_downcase) == "microsoft.network/privatednszones") | .name' <<< "$inventory")
+while IFS= read -r zone; do
+    [[ -z "$zone" ]] && continue
+    links=$(az network private-dns link vnet list --subscription "$SUBSCRIPTION_ID" \
+        --resource-group "$RESOURCE_GROUP" --zone-name "$zone" --output json)
+    linked_vnets=$(jq -r '.[].virtualNetwork.id' <<< "$links")
+    while IFS= read -r vnet; do
+        [[ -z "$vnet" ]] && continue
+        require_target_resource "$vnet"
+    done <<< "$linked_vnets"
+done <<< "$private_zones"
+
+# Parent zones are shared across regions. Only the configured regional delegation
+# whose nameservers match this child zone may be removed.
+delegations='[]'
+public_zones=$(jq -r '.[] | select((.type | ascii_downcase) == "microsoft.network/dnszones") | .name' <<< "$inventory")
+while IFS= read -r zone; do
+    [[ -z "$zone" ]] && continue
+    : "${REGIONAL_DNS_LABEL:?REGIONAL_DNS_LABEL is required for public DNS cleanup}"
+    parent_id=""
+    for candidate in "${CX_PARENT_ZONE_ID:-}" "${SVC_PARENT_ZONE_ID:-}"; do
+        candidate_name="${candidate##*/}"
+        if [[ -n "$candidate" && "${zone,,}" == "${REGIONAL_DNS_LABEL,,}.${candidate_name,,}" ]]; then
+            parent_id="$candidate"
+            break
+        fi
+    done
+    if [[ -z "$parent_id" || "$REGIONAL_DNS_LABEL" == */* || "$REGIONAL_DNS_LABEL" == *.* ]]; then
+        echo "Public DNS zone does not match an explicit regional child of a configured parent: $zone" >&2
+        exit 1
+    fi
+    IFS=/ read -r _ subscriptions parent_subscription groups parent_group providers namespace zone_type parent_zone <<< "$parent_id"
+    if [[ "${subscriptions,,}" != subscriptions || "${groups,,}" != resourcegroups || "${providers,,}" != providers || "${namespace,,}" != microsoft.network || "${zone_type,,}" != dnszones || -z "$parent_zone" || "$parent_zone" == */* ]]; then
+        echo "Invalid parent DNS zone ARM ID: $parent_id" >&2
+        exit 1
+    fi
+    records=$(az network dns record-set ns list --subscription "$parent_subscription" \
+        --resource-group "$parent_group" --zone-name "$parent_zone" --output json)
+    record=$(jq -c --arg label "$REGIONAL_DNS_LABEL" '[.[] | select((.name | ascii_downcase) == ($label | ascii_downcase))] |
+        if length == 0 then null elif length == 1 then .[0] else error("duplicate delegation") end' <<< "$records")
+    if [[ "$record" == null ]]; then
+        continue
+    fi
+    child=$(az network dns zone show --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --name "$zone" --output json)
+    jq -e --argjson child "$child" '
+        (.etag | type == "string" and length > 0) and
+        (.nsRecords | length > 0) and
+        ([.nsRecords[].nsdname | ascii_downcase | rtrimstr(".")] | sort) ==
+        ([$child.nameServers[] | ascii_downcase | rtrimstr(".")] | sort)' <<< "$record" >/dev/null
+    delegations=$(jq -c --arg id "$parent_id/NS/$REGIONAL_DNS_LABEL" --arg etag "$(jq -r '.etag' <<< "$record")" \
+        '. + [{id: $id, etag: $etag}]' <<< "$delegations")
+done <<< "$public_zones"
 
 # Function to log actions
 log() {
@@ -69,7 +153,7 @@ fi
 has_locks() {
     local resource_id="$1"
     local lock_count
-    lock_count=$(az lock list --resource "$resource_id" --query "length(@)" --output tsv 2>/dev/null || echo "0")
+    lock_count=$(az lock list --subscription "$SUBSCRIPTION_ID" --resource "$resource_id" --query "length(@)" --output tsv)
     [[ "$lock_count" -gt 0 ]]
 }
 
@@ -87,10 +171,12 @@ safe_delete() {
 
     while IFS= read -r resource_id; do
         [[ -z "$resource_id" ]] && continue
+        require_target_resource "$resource_id"
 
-        if has_locks "$resource_id"; then
+        lock_count=$(az lock list --subscription "$SUBSCRIPTION_ID" --resource "$resource_id" --query "length(@)" --output tsv)
+        if [[ "$lock_count" -gt 0 ]]; then
             log WARN "Skipping locked resource: $resource_id"
-            continue
+            return 1
         fi
 
         local resource_name
@@ -110,11 +196,12 @@ safe_delete() {
                     sleep 10  # Wait between retries
                 fi
 
-                if az resource delete --ids "$resource_id" --output none 2>/dev/null; then
+                if az resource delete --subscription "$SUBSCRIPTION_ID" --ids "$resource_id" --output none; then
                     log SUCCESS "Deleted: $resource_name ($resource_type)"
                     break
                 elif [[ $attempt -eq $max_retries ]]; then
                     log ERROR "Failed to delete after $max_retries attempts: $resource_name ($resource_type)"
+                    return 1
                 else
                     log WARN "Attempt $attempt failed for: $resource_name ($resource_type) (retrying...)"
                 fi
@@ -131,7 +218,7 @@ get_resources_by_type() {
     az resource list --resource-group "$RESOURCE_GROUP" \
         --resource-type "$resource_type" \
         --query "[].id" \
-        --output tsv 2>/dev/null || true
+        --output tsv
 }
 
 # Function to get resources by multiple types (OR condition)
@@ -154,6 +241,10 @@ get_resources_by_types() {
     echo "$all_resources"
 }
 
+# Cluster deletion must succeed before removing networking or service dependencies.
+clusters=$(get_resources_by_type "Microsoft.ContainerService/managedClusters")
+safe_delete "$clusters" "AKS clusters"
+
 # Step 1: Remove NSP (Network Security Perimeter) associations first
 # This prevents dependency issues when deleting associated resources
 log STEP "Step 1: Removing NSP associations"
@@ -161,20 +252,23 @@ nsp_ids=$(get_resources_by_type "Microsoft.Network/networkSecurityPerimeters")
 if [[ -n "$nsp_ids" ]]; then
     while IFS= read -r nsp_id; do
         [[ -z "$nsp_id" ]] && continue
+        require_target_resource "$nsp_id"
 
-        if has_locks "$nsp_id"; then
+        lock_count=$(az lock list --subscription "$SUBSCRIPTION_ID" --resource "$nsp_id" --query "length(@)" --output tsv)
+        if [[ "$lock_count" -gt 0 ]]; then
             log WARN "Skipping locked NSP: $nsp_id"
-            continue
+            exit 1
         fi
 
         if [[ "$DRY_RUN" == "true" ]]; then
             log INFO "[DRY RUN] Would delete NSP and associations: $(basename "$nsp_id")"
         else
             log INFO "Deleting NSP and associations: $(basename "$nsp_id")"
-            if az network perimeter delete --yes --force --ids "$nsp_id" --output none 2>/dev/null; then
+            if az network perimeter delete --subscription "$SUBSCRIPTION_ID" --yes --ids "$nsp_id" --output none; then
                 log SUCCESS "Deleted NSP: $(basename "$nsp_id")"
             else
                 log ERROR "Failed to delete NSP: $(basename "$nsp_id")"
+                exit 1
             fi
         fi
     done <<< "$nsp_ids"
@@ -203,7 +297,7 @@ log STEP "Step 2a: Removing private DNS zone groups"
 dns_zone_groups=$(az resource list --resource-group "$RESOURCE_GROUP" \
     --resource-type "Microsoft.Network/privateEndpoints/privateDnsZoneGroups" \
     --query "[].id" \
-    --output tsv 2>/dev/null || true)
+    --output tsv)
 safe_delete "$dns_zone_groups" "private DNS zone groups"
 
 # Step 2b: Delete private endpoint connections
@@ -222,7 +316,7 @@ log STEP "Step 2d: Removing virtual network links from private DNS zones"
 vnet_links=$(az resource list --resource-group "$RESOURCE_GROUP" \
     --resource-type "Microsoft.Network/privateDnsZones/virtualNetworkLinks" \
     --query "[].id" \
-    --output tsv 2>/dev/null || true)
+    --output tsv)
 safe_delete "$vnet_links" "private DNS zone virtual network links"
 
 # Step 2e: Delete private link services
@@ -246,94 +340,22 @@ if [[ -n "$remaining_dns_zones" ]] && [[ "$DRY_RUN" != "true" ]]; then
     log INFO "These may require manual intervention or additional cleanup cycles"
 fi
 
-# Step 2g: List public DNS zones
-log STEP "Step 2g: Deleting public DNS zones"
-public_dns_zones=$(get_resources_by_type "Microsoft.Network/dnszones")
-if [[ -n "$public_dns_zones" ]]; then
-    subscriptions=$(az account list --query "[].id" --output tsv 2>/dev/null || true)
-    while IFS= read -r zone_id; do
-        [[ -z "$zone_id" ]] && continue
-        zone_name=$(basename "$zone_id")
-        echo "Found public DNS zone: $zone_name"
-
-        # Check if this zone has a potential parent zone
-        if [[ "$zone_name" == *.*.* ]]; then
-            parent_domain=$(echo "$zone_name" | sed 's/^[^.]*\.//')
-            echo "  Potential parent zone: $parent_domain"
-
-            # Search for the parent zone across all subscriptions
-            echo "  Searching for parent zone in all subscriptions..."
-            parent_zone_id=""
-
-            # Search in all subscriptions
-            if [[ -n "$subscriptions" ]]; then
-                while IFS= read -r sub_id; do
-                    [[ -z "$sub_id" ]] && continue
-                    # Search for the parent zone in this subscription
-                    zone_id=$(az network dns zone list --subscription "$sub_id" --query "[?name=='$parent_domain'].id | [0]" --output tsv 2>/dev/null || true)
-                    if [[ -n "$zone_id" ]] && [[ "$zone_id" != "null" ]]; then
-                        parent_zone_id="$zone_id"
-                        break
-                    fi
-                done <<< "$subscriptions"
-            fi
-
-            if [[ -n "$parent_zone_id" ]]; then
-                echo "  Found parent zone: $parent_domain"
-                echo "    Resource ID: $parent_zone_id"
-
-                # Extract subscription ID and resource group from the parent zone resource ID
-                parent_subscription=$(echo "$parent_zone_id" | cut -d'/' -f3)
-                parent_rg=$(echo "$parent_zone_id" | cut -d'/' -f5)
-                subdomain_name=$(echo "$zone_name" | sed 's/\..*//')
-
-                # Check if NS record exists for the subdomain
-                ns_record_exists=$(az network dns record-set ns show \
-                    --subscription "$parent_subscription" \
-                    --resource-group "$parent_rg" \
-                    --zone-name "$parent_domain" \
-                    --name "$subdomain_name" \
-                    --query "name" --output tsv 2>/dev/null || echo "")
-
-                if [[ "$DRY_RUN" == "true" ]]; then
-                    if [[ -n "$ns_record_exists" ]]; then
-                        echo "    [DRY RUN] Would remove NS record set '$subdomain_name' from parent zone"
-                    else
-                        echo "    [DRY RUN] No delegation found for '$subdomain_name' in parent zone"
-                    fi
-                else
-                    if [[ -n "$ns_record_exists" ]]; then
-                        echo "    Removing NS delegation record '$subdomain_name' from parent zone"
-                        if az network dns record-set ns delete \
-                            --subscription "$parent_subscription" \
-                            --resource-group "$parent_rg" \
-                            --zone-name "$parent_domain" \
-                            --name "$subdomain_name" \
-                            --yes --output none 2>/dev/null; then
-                            echo "    Successfully removed delegation for: $zone_name"
-                        else
-                            echo "    Failed to remove delegation for: $zone_name"
-                        fi
-                    else
-                        echo "    No delegation found for '$subdomain_name' in parent zone"
-                    fi
-                fi
-            else
-                echo "  Parent zone not found in any subscription... let's move on"
-            fi
-        else
-            echo "  No parent zone (top-level domain)"
-        fi
-    done <<< "$public_dns_zones"
-else
-    echo "No public DNS zones found"
-fi
+# Step 2g: Remove only the prevalidated regional NS records from shared parents.
+delegation_rows=$(jq -r '.[] | [.id, .etag] | @tsv' <<< "$delegations")
+while IFS=$'\t' read -r delegation_id etag; do
+    [[ -z "$delegation_id" ]] && continue
+    if [[ "$DRY_RUN" == true ]]; then
+        log INFO "[DRY RUN] Would remove delegation: $delegation_id"
+    else
+        az network dns record-set ns delete --ids "$delegation_id" --if-match "$etag" --yes
+    fi
+done <<< "$delegation_rows"
 
 # Step 3: Delete remaining application and infrastructure resources (excluding VNETs/NSGs, DCRs/DCEs, and Container Instances)
 # These resources can be safely deleted after handling private networking
 # Note: Skip container instances since this script may be running inside one
 log STEP "Step 3: Deleting application and infrastructure resources (excluding networking, monitoring, and container instances)"
-all_resources=$(az resource list --resource-group "$RESOURCE_GROUP" --query "[].id" --output tsv 2>/dev/null || true)
+all_resources=$(az resource list --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --query "[].id" --output tsv)
 non_network_resources=""
 while IFS= read -r resource_id; do
     [[ -z "$resource_id" ]] && continue
@@ -387,10 +409,15 @@ log STEP "Step 7: Purging soft-deleted Key Vaults"
 # Note: The original query was filtering by resource group, but this can be problematic if the vaults were deleted from different resource groups
 # TODO: Switch around the query to filter by resource group when needed
 # deleted_vaults=$(az keyvault list-deleted --query "[?contains(properties.vaultId, '/resourceGroups/$RESOURCE_GROUP/')].name" --output tsv 2>/dev/null || echo "")
-deleted_vaults=$(az keyvault list-deleted --query '[].name' --output tsv 2>/dev/null || echo "")
+deleted_vaults=""
+if [[ "$PURGE_KEY_VAULTS" == true ]]; then
+    vaults=$(az keyvault list-deleted --subscription "$SUBSCRIPTION_ID" --output json)
+    deleted_vaults=$(jq -r --arg prefix "${target_group,,}/providers/microsoft.keyvault/vaults/" \
+        '.[] | select((.properties.vaultId | ascii_downcase | startswith($prefix))) | [.name, .properties.location] | @tsv' <<< "$vaults")
+fi
 
 if [[ -n "$deleted_vaults" ]]; then
-    while IFS= read -r vault_name; do
+    while IFS=$'\t' read -r vault_name vault_location; do
         [[ -z "$vault_name" ]] && continue
 
         if [[ "$DRY_RUN" == "true" ]]; then
@@ -407,8 +434,8 @@ if [[ -n "$deleted_vaults" ]]; then
                 fi
 
                 # Capture error output from az keyvault purge
-                error_output=$(az keyvault purge --name "$vault_name" --no-wait 2>&1)
-                purge_result=$?
+                purge_result=0
+                error_output=$(az keyvault purge --subscription "$SUBSCRIPTION_ID" --name "$vault_name" --location "$vault_location" 2>&1) || purge_result=$?
 
                 if [[ $purge_result -eq 0 ]]; then
                     log SUCCESS "Purged Key Vault: $vault_name"
@@ -416,6 +443,7 @@ if [[ -n "$deleted_vaults" ]]; then
                 elif [[ $attempt -eq $max_retries ]]; then
                     log ERROR "Failed to purge after $max_retries attempts: $vault_name"
                     log ERROR "Last error: $error_output"
+                    exit 1
                 else
                     log WARN "Attempt $attempt failed for: $vault_name (retrying...)"
                     log WARN "Error: $error_output"
@@ -434,8 +462,8 @@ fi
 log STEP "Cleanup completed for resource group: $RESOURCE_GROUP"
 
 # Check what's left
-remaining_count=$(az resource list --resource-group "$RESOURCE_GROUP" --query "length(@)" --output tsv 2>/dev/null || echo "0")
-locked_count=$(az resource list --resource-group "$RESOURCE_GROUP" --query "length([?locks])" --output tsv 2>/dev/null || echo "0")
+remaining_count=$(az resource list --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --query "length([?type!='Microsoft.ContainerInstance/containerGroups'])" --output tsv)
+locked_count=0
 
 if [[ "$remaining_count" -eq 0 ]]; then
     log SUCCESS "All resources have been deleted from the resource group"
@@ -444,4 +472,5 @@ elif [[ "$locked_count" -gt 0 ]]; then
 else
     log WARN "Resource group cleanup completed. $remaining_count resources remain"
     log INFO "Some resources may have failed to delete due to dependencies or errors"
+    [[ "$DRY_RUN" == true ]] || exit 1
 fi

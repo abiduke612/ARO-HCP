@@ -41,6 +41,10 @@ resourceGroups:
     variables:
     - name: RESOURCE_GROUP
       configRef: mgmt.rg
+    - name: SUBSCRIPTION_ID
+      value: '$azureSubscriptionId()'
+    - name: REGION
+      configRef: region
     shellIdentity:
       input:
         resourceGroup: global
